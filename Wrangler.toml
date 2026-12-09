@@ -4,6 +4,6 @@ compatibility_date = 2025-01-01
 
 [[d1_databases]]
     "binding" = "DB"
-    "database_name ="voting-db"
+    "database_name = "voting-db"
     "database_id" = "55ed3092-c83f-41bf-b1c5-b6505f8c53ff"
  
