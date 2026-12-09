@@ -102,14 +102,14 @@
         <thead><tr><th>ID</th><th>Name</th><th>Position</th><th>Votes</th><th>Actions</th></tr></thead>
         <tbody id="candRows"></tbody>
       </table></div>
-      <div class="addrow">
+      <div class="addrow" id="addRow">
         <div>Candidate name<input id="newCandName" placeholder="Full name"></div>
         <div>Position<select id="newCandPos"></select></div>
         <button onclick="addCandidate()">Add Candidate</button>
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="voteCard">
       <h3>Voting Results Records</h3>
       <div class="wrap"><table>
         <thead><tr><th>Student</th><th>Position</th><th>Candidate</th><th>Actions</th></tr></thead>
@@ -117,7 +117,7 @@
       </table></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="userCard">
       <h3>Student Records</h3>
       <div class="wrap"><table>
         <thead><tr><th>Name</th><th>Username</th><th>Actions</th></tr></thead>
@@ -132,40 +132,29 @@
 
 <footer>&copy; 2026 Online Voting System<br>School Voting Project</footer>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-/* ---------- Data ---------- */
+// ====== STEP: PASTE YOUR SUPABASE DETAILS HERE (inside the quotes) ======
+const SUPABASE_URL = "PASTE_YOUR_PROJECT_URL";
+const SUPABASE_KEY = "PASTE_YOUR_ANON_PUBLIC_KEY";
+// =========================================================================
+
 var POSITIONS = ["President", "Vice President", "Secretary", "Treasurer"];
+var configured = SUPABASE_URL.indexOf("https://") === 0 && SUPABASE_KEY.indexOf("PASTE") !== 0;
+var sb = configured ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
-function load(k, fallback){
-  try{ var v = JSON.parse(localStorage.getItem(k)); return v === null ? fallback : v; }
-  catch(e){ return fallback; }
-}
-function save(k,v){ localStorage.setItem(k, JSON.stringify(v)); }
-
-var users = load("ovs_users", []);
-var votes = load("ovs_votes", []);
-var candidates = load("ovs_candidates", null);
-if(candidates === null){
-  candidates = [
-    {id:"C-001", name:"Audrey Cabilla",     position:"President"},
-    {id:"C-002", name:"Monique Tanting",    position:"Vice President"},
-    {id:"C-003", name:"Jullia May Sanchez", position:"Secretary"},
-    {id:"C-004", name:"Kyla Pagaduan",      position:"Treasurer"}
-  ];
-  save("ovs_candidates", candidates);
-}
-var current = null;
+var me = null, candidates = [], myVoteList = [], allVotes = [], students = [];
 
 function esc(s){ return String(s).replace(/[&<>"']/g, function(c){
   return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
-function byUser(u){ return users.find(function(x){ return x.username === u; }); }
 function byCand(id){ return candidates.find(function(c){ return c.id === id; }); }
-function nextCandId(){
-  var max = 0;
-  candidates.forEach(function(c){ var n = parseInt(String(c.id).replace(/\D/g,""),10); if(n > max) max = n; });
-  return "C-" + String(max + 1).padStart(3, "0");
+function toEmail(u){ return u.toLowerCase() + "@votingsystem.app"; }
+function validUser(u){ return /^[A-Za-z0-9._-]+$/.test(u); }
+function notConnected(el){
+  if(sb) return false;
+  el.textContent = "Supabase is not connected yet. Paste your Project URL and anon key in the code.";
+  return true;
 }
-function validVotes(){ return votes.filter(function(v){ return byCand(v.candidateId); }); }
 
 /* ---------- Navigation ---------- */
 function show(id){
@@ -175,88 +164,152 @@ function show(id){
 }
 
 /* ---------- Auth ---------- */
-function signup(){
+async function signup(){
+  if(notConnected(signMsg)) return;
   var name = signName.value.trim(), user = signUser.value.trim(), pass = signPass.value;
   if(!name || !user || !pass){ signMsg.textContent = "Please fill in all fields."; return; }
-  if(byUser(user)){ signMsg.textContent = "That username is already taken."; return; }
-  users.push({name:name, username:user, password:pass});
-  save("ovs_users", users);
+  if(!validUser(user)){ signMsg.textContent = "Username: letters, numbers, dot, dash, underscore only (no spaces)."; return; }
+  if(pass.length < 6){ signMsg.textContent = "Password must be at least 6 characters."; return; }
+  signMsg.textContent = "Creating account...";
+  var r = await sb.auth.signUp({
+    email: toEmail(user), password: pass,
+    options: { data: { name: name, username: user.toLowerCase() } }
+  });
+  if(r.error){
+    signMsg.textContent = /already|database/i.test(r.error.message) ? "That username is already taken." : r.error.message;
+    return;
+  }
+  await sb.auth.signOut();
   signName.value = signUser.value = signPass.value = ""; signMsg.textContent = "";
   alert("Account created. You can log in now.");
   show("loginPage");
 }
-function login(){
-  var u = byUser(loginUser.value.trim());
-  if(!u || u.password !== loginPass.value){ loginMsg.textContent = "Wrong username or password."; return; }
-  current = u.username; loginMsg.textContent = "";
-  loginUser.value = loginPass.value = "";
+
+async function login(){
+  if(notConnected(loginMsg)) return;
+  var user = loginUser.value.trim(), pass = loginPass.value;
+  if(!user || !pass){ loginMsg.textContent = "Please enter your username and password."; return; }
+  loginMsg.textContent = "Logging in...";
+  var r = await sb.auth.signInWithPassword({ email: toEmail(user), password: pass });
+  if(r.error){
+    loginMsg.textContent = /confirm/i.test(r.error.message)
+      ? "Email not confirmed. Turn off 'Confirm email' in Supabase > Authentication > Providers > Email."
+      : "Wrong username or password.";
+    return;
+  }
+  await sb.rpc("log_login");
+  loginUser.value = loginPass.value = ""; loginMsg.textContent = "";
+  await enter();
+}
+
+async function logout(){
+  if(sb) await sb.auth.signOut();
+  me = null; show("loginPage");
+}
+
+async function enter(){
+  var s = await sb.auth.getSession();
+  if(!s.data.session){ show("loginPage"); return; }
+  var p = await sb.from("profiles").select("id,name,username,is_admin").eq("id", s.data.session.user.id).single();
+  if(p.error){
+    await sb.auth.signOut();
+    loginMsg.textContent = "Could not load your profile. Check that the SQL setup was run.";
+    show("loginPage"); return;
+  }
+  me = p.data;
+  await loadData();
   show("dashPage"); renderDash();
 }
-function logout(){ current = null; show("loginPage"); }
+
+/* ---------- Data ---------- */
+async function loadData(){
+  var c = await sb.from("candidate_results").select("*").order("id");
+  candidates = c.data || [];
+  var mv = await sb.from("votes").select("id,candidate_id,position").eq("student_id", me.id);
+  myVoteList = mv.data || [];
+  if(me.is_admin){
+    var av = await sb.from("votes")
+      .select("id,candidate_id,position,student_id,profiles(name,username),candidates(name)").order("id");
+    allVotes = av.data || [];
+    var st = await sb.from("profiles").select("id,name,username").order("name");
+    students = st.data || [];
+  } else { allVotes = []; students = []; }
+}
+
+async function refresh(){
+  await loadData();
+  if(!document.getElementById("resultsPage").classList.contains("hidden")) renderResults();
+  if(!document.getElementById("dashPage").classList.contains("hidden")) renderDash();
+}
 
 /* ---------- Voting ---------- */
 function renderDash(){
-  var all = validVotes();
-  var mine = all.filter(function(v){ return v.username === current; });
-  totalVotes.textContent = all.length;
+  var total = candidates.reduce(function(s,c){ return s + Number(c.votes); }, 0);
+  totalVotes.textContent = total;
   positionCount.textContent = POSITIONS.length;
-  myVotes.textContent = mine.length + "/" + POSITIONS.length;
+  myVotes.textContent = myVoteList.length + "/" + POSITIONS.length;
 
   var html = "";
   POSITIONS.forEach(function(pos){
     var list = candidates.filter(function(c){ return c.position === pos; });
-    var v = mine.find(function(x){ return byCand(x.candidateId).position === pos; });
+    var v = myVoteList.find(function(x){ return x.position === pos; });
     html += "<div style='margin-bottom:14px'><strong>" + esc(pos) + "</strong><br>";
     if(v){
-      html += "Your vote: " + esc(byCand(v.candidateId).name) + " &nbsp; " +
+      var c = byCand(v.candidate_id);
+      html += "Your vote: " + esc(c ? c.name : "?") + " &nbsp; " +
         "<button class='btn-update' onclick='updateVote(" + v.id + ")'>Update</button> " +
         "<button class='btn-delete' onclick='deleteVote(" + v.id + ")'>Delete</button>";
     } else if(!list.length){
       html += "<em>No candidates for this position.</em>";
     } else {
       html += "<select id='sel_" + pos.replace(/\s/g,"_") + "'>" +
-        list.map(function(c){ return "<option value='" + esc(c.id) + "'>" + esc(c.name) + " (" + esc(c.id) + ")</option>"; }).join("") +
+        list.map(function(c){ return "<option value='" + c.id + "'>" + esc(c.name) + " (#" + c.id + ")</option>"; }).join("") +
         "</select><button onclick='castVote(\"" + pos + "\")'>Vote</button>";
     }
     html += "</div>";
   });
   ballot.innerHTML = html;
 }
-function castVote(pos){
-  var id = document.getElementById("sel_" + pos.replace(/\s/g,"_")).value;
-  votes.push({id:Date.now() + Math.floor(Math.random()*1000), username:current, candidateId:id});
-  save("ovs_votes", votes); renderDash();
+
+async function castVote(pos){
+  var id = Number(document.getElementById("sel_" + pos.replace(/\s/g,"_")).value);
+  var r = await sb.from("votes").insert({ student_id: me.id, candidate_id: id, position: pos });
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
 }
 
-/* ---------- UPDATE / DELETE : voting results ---------- */
-function updateVote(id){
-  var v = votes.find(function(x){ return x.id === id; });
+async function updateVote(id){
+  var v = myVoteList.find(function(x){ return x.id === id; }) || allVotes.find(function(x){ return x.id === id; });
   if(!v) return;
-  var c = byCand(v.candidateId);
-  var list = candidates.filter(function(x){ return x.position === c.position; });
-  var n = prompt("Update vote for " + c.position + ":\n" +
-    list.map(function(x,i){ return (i+1) + ". " + x.name + " (" + x.id + ")"; }).join("\n") +
+  var list = candidates.filter(function(x){ return x.position === v.position; });
+  var n = prompt("Update vote for " + v.position + ":\n" +
+    list.map(function(x,i){ return (i+1) + ". " + x.name + " (#" + x.id + ")"; }).join("\n") +
     "\n\nType the number of the new candidate:");
   if(n === null) return;
   var pick = list[parseInt(n,10) - 1];
   if(!pick){ alert("Invalid choice."); return; }
-  v.candidateId = pick.id; save("ovs_votes", votes); refresh();
-}
-function deleteVote(id){
-  if(!confirm("Delete this vote?")) return;
-  votes = votes.filter(function(x){ return x.id !== id; });
-  save("ovs_votes", votes); refresh();
+  var r = await sb.from("votes").update({ candidate_id: pick.id }).eq("id", id);
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
 }
 
-/* ---------- ADD / UPDATE / DELETE : candidates ---------- */
-function addCandidate(){
+async function deleteVote(id){
+  if(!confirm("Delete this vote?")) return;
+  var r = await sb.from("votes").delete().eq("id", id);
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
+}
+
+/* ---------- ADD / UPDATE / DELETE : candidates (admin) ---------- */
+async function addCandidate(){
   var name = newCandName.value.trim();
   if(!name){ alert("Please enter the candidate's name."); return; }
-  candidates.push({id:nextCandId(), name:name, position:newCandPos.value});
-  save("ovs_candidates", candidates);
-  newCandName.value = ""; refresh();
+  var r = await sb.from("candidates").insert({ name: name, position: newCandPos.value });
+  if(r.error){ alert(r.error.message); return; }
+  newCandName.value = ""; await refresh();
 }
-function updateCandidate(id){
+
+async function updateCandidate(id){
   var c = byCand(id); if(!c) return;
   var name = prompt("Update candidate name:", c.name);
   if(name === null) return;
@@ -271,61 +324,59 @@ function updateCandidate(id){
     newPos = p;
   }
   if(newPos !== c.position){
-    var has = votes.some(function(v){ return v.candidateId === id; });
-    if(has && !confirm("Changing the position will remove the votes already cast for " + c.name + ". Continue?")) return;
-    votes = votes.filter(function(v){ return v.candidateId !== id; });
-    save("ovs_votes", votes);
+    if(Number(c.votes) > 0 && !confirm("Changing the position will remove the votes already cast for " + c.name + ". Continue?")) return;
+    var d = await sb.from("votes").delete().eq("candidate_id", id);
+    if(d.error){ alert(d.error.message); return; }
   }
-  if(name.trim()) c.name = name.trim();
-  c.position = newPos;
-  save("ovs_candidates", candidates); refresh();
-}
-function deleteCandidate(id){
-  if(!confirm("Delete this candidate and all votes for them?")) return;
-  candidates = candidates.filter(function(c){ return c.id !== id; });
-  votes = votes.filter(function(v){ return v.candidateId !== id; });
-  save("ovs_candidates", candidates); save("ovs_votes", votes); refresh();
+  var r = await sb.from("candidates").update({ name: name.trim() || c.name, position: newPos }).eq("id", id);
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
 }
 
-/* ---------- UPDATE / DELETE : students ---------- */
-function updateUser(username){
-  var u = byUser(username); if(!u) return;
-  var name = prompt("Update full name:", u.name);
-  if(name === null) return;
-  var pass = prompt("Update password (leave empty to keep the same):", "");
-  if(pass === null) return;
-  if(name.trim()) u.name = name.trim();
-  if(pass) u.password = pass;
-  save("ovs_users", users); refresh();
+async function deleteCandidate(id){
+  if(!confirm("Delete this candidate and all votes for them?")) return;
+  var r = await sb.from("candidates").delete().eq("id", id);
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
 }
-function deleteUser(username){
+
+/* ---------- UPDATE / DELETE : students (admin) ---------- */
+async function updateUser(id){
+  var u = students.find(function(x){ return x.id === id; }); if(!u) return;
+  var name = prompt("Update full name:", u.name);
+  if(name === null || !name.trim()) return;
+  var r = await sb.from("profiles").update({ name: name.trim() }).eq("id", id);
+  if(r.error){ alert(r.error.message); return; }
+  await refresh();
+}
+
+async function deleteUser(id){
   if(!confirm("Delete this student and all of their votes?")) return;
-  users = users.filter(function(x){ return x.username !== username; });
-  votes = votes.filter(function(x){ return x.username !== username; });
-  save("ovs_users", users); save("ovs_votes", votes);
-  if(username === current){ logout(); return; }
-  refresh();
+  var r = await sb.rpc("admin_delete_student", { target: id });
+  if(r.error){ alert(r.error.message); return; }
+  if(me && id === me.id){ await logout(); return; }
+  await refresh();
 }
 
 /* ---------- Results ---------- */
-function showResults(){ show("resultsPage"); renderResults(); }
-function refresh(){
-  if(!document.getElementById("resultsPage").classList.contains("hidden")) renderResults();
-  if(current && !document.getElementById("dashPage").classList.contains("hidden")) renderDash();
-}
+async function showResults(){ await loadData(); show("resultsPage"); renderResults(); }
+
 function renderResults(){
-  var all = validVotes();
+  var isAdmin = !!(me && me.is_admin);
+  addRow.classList.toggle("hidden", !isAdmin);
+  voteCard.classList.toggle("hidden", !isAdmin);
+  userCard.classList.toggle("hidden", !isAdmin);
 
   newCandPos.innerHTML = POSITIONS.map(function(p){ return "<option>" + esc(p) + "</option>"; }).join("");
 
   var t = "";
   POSITIONS.forEach(function(pos){
     var list = candidates.filter(function(c){ return c.position === pos; });
-    var total = all.filter(function(v){ return byCand(v.candidateId).position === pos; }).length;
+    var total = list.reduce(function(s,c){ return s + Number(c.votes); }, 0);
     t += "<h4>" + esc(pos) + " (" + total + " votes)</h4>";
     if(!list.length) t += "<em>No candidates.</em>";
     list.forEach(function(c){
-      var n = all.filter(function(v){ return v.candidateId === c.id; }).length;
+      var n = Number(c.votes);
       var pct = total ? Math.round(n / total * 100) : 0;
       t += esc(c.name) + ": " + n + " (" + pct + "%)<div class='bar'><span style='width:" + pct + "%'></span></div>";
     });
@@ -333,25 +384,35 @@ function renderResults(){
   tally.innerHTML = t;
 
   candRows.innerHTML = candidates.length ? candidates.map(function(c){
-    var n = all.filter(function(v){ return v.candidateId === c.id; }).length;
-    return "<tr><td>" + esc(c.id) + "</td><td>" + esc(c.name) + "</td><td>" + esc(c.position) + "</td><td>" + n + "</td><td>" +
-      "<button class='btn-update' onclick='updateCandidate(\"" + esc(c.id) + "\")'>Update</button> " +
-      "<button class='btn-delete' onclick='deleteCandidate(\"" + esc(c.id) + "\")'>Delete</button></td></tr>";
+    return "<tr><td>" + c.id + "</td><td>" + esc(c.name) + "</td><td>" + esc(c.position) + "</td><td>" + Number(c.votes) + "</td><td>" +
+      (isAdmin
+        ? "<button class='btn-update' onclick='updateCandidate(" + c.id + ")'>Update</button> " +
+          "<button class='btn-delete' onclick='deleteCandidate(" + c.id + ")'>Delete</button>"
+        : "-") + "</td></tr>";
   }).join("") : "<tr><td colspan='5'>No candidates yet.</td></tr>";
 
-  voteRows.innerHTML = all.length ? all.map(function(v){
-    var u = byUser(v.username), c = byCand(v.candidateId);
-    return "<tr><td>" + esc(u ? u.name : v.username) + "</td><td>" + esc(c.position) + "</td><td>" + esc(c.name) + "</td><td>" +
-      "<button class='btn-update' onclick='updateVote(" + v.id + ")'>Update</button> " +
-      "<button class='btn-delete' onclick='deleteVote(" + v.id + ")'>Delete</button></td></tr>";
-  }).join("") : "<tr><td colspan='4'>No votes yet.</td></tr>";
+  if(isAdmin){
+    voteRows.innerHTML = allVotes.length ? allVotes.map(function(v){
+      var sname = v.profiles ? v.profiles.name : "?", cname = v.candidates ? v.candidates.name : "?";
+      return "<tr><td>" + esc(sname) + "</td><td>" + esc(v.position) + "</td><td>" + esc(cname) + "</td><td>" +
+        "<button class='btn-update' onclick='updateVote(" + v.id + ")'>Update</button> " +
+        "<button class='btn-delete' onclick='deleteVote(" + v.id + ")'>Delete</button></td></tr>";
+    }).join("") : "<tr><td colspan='4'>No votes yet.</td></tr>";
 
-  userRows.innerHTML = users.length ? users.map(function(u){
-    return "<tr><td>" + esc(u.name) + "</td><td>" + esc(u.username) + "</td><td>" +
-      "<button class='btn-update' onclick='updateUser(\"" + esc(u.username) + "\")'>Update</button> " +
-      "<button class='btn-delete' onclick='deleteUser(\"" + esc(u.username) + "\")'>Delete</button></td></tr>";
-  }).join("") : "<tr><td colspan='3'>No students yet.</td></tr>";
+    userRows.innerHTML = students.length ? students.map(function(u){
+      return "<tr><td>" + esc(u.name) + "</td><td>" + esc(u.username) + "</td><td>" +
+        "<button class='btn-update' onclick='updateUser(\"" + u.id + "\")'>Update</button> " +
+        "<button class='btn-delete' onclick='deleteUser(\"" + u.id + "\")'>Delete</button></td></tr>";
+    }).join("") : "<tr><td colspan='3'>No students yet.</td></tr>";
+  }
 }
+
+/* ---------- Start ---------- */
+(async function init(){
+  if(!configured){ loginMsg.textContent = "Supabase is not connected yet. Paste your Project URL and anon key in the code."; return; }
+  var s = await sb.auth.getSession();
+  if(s.data.session) await enter();
+})();
 </script>
 </body>
 </html>
